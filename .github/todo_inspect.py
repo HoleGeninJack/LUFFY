@@ -1,173 +1,148 @@
 #!/usr/bin/env python3
-import base64
-import json
-import os
-import re
-import subprocess
-import urllib.request
+import json, os, re, subprocess, urllib.request
 from pathlib import Path
 
 ROOT = os.environ.get("GITHUB_WORKSPACE", os.getcwd())
 os.chdir(ROOT)
-
+BASE = "266cbc22215201a93c02e37200fe32be98a9e931"
+DEV = "7463fefd0f55ae2ba0b919e06527588022893495"
+CHANGED = ["luffy/deepscaler/utils.py", "luffy/verl/verl/protocol.py"]
 
 def sh(args, check=True):
     p = subprocess.run(args, cwd=ROOT, capture_output=True)
     out = p.stdout.decode("utf-8", "replace")
     err = p.stderr.decode("utf-8", "replace")
     if check and p.returncode != 0:
-        raise RuntimeError(f"Command failed {args}: {err}\n{out}")
+        raise RuntimeError(f"{args}\nSTDOUT:{out}\nSTDERR:{err}")
     return out
 
-
-sh(["git", "fetch", "origin", "main:refs/remotes/origin/main"], check=False)
-head = sh(["git", "rev-parse", "HEAD"]).strip()
-try:
-    main_sha = sh(["git", "rev-parse", "origin/main"]).strip()
-    main_ref = "origin/main"
-except Exception:
-    main_sha = "266cbc22215201a93c02e37200fe32be98a9e931"
-    main_ref = main_sha
-
-
-def git_text(ref, path):
+def show(ref, path):
     return sh(["git", "show", f"{ref}:{path}"])
 
+def parse_todo_text(line):
+    # Mirror the README generator: consume '#' and TODO, optional colon, keep '(author)'.
+    m = re.search(r"#\s*TODO\b:?\s*(.*)$", line)
+    if m:
+        return m.group(1).strip()
+    idx = line.find("TODO")
+    if idx >= 0:
+        return line[idx + 4:].lstrip(": ").strip()
+    return None
 
-def scan(ref):
-    files = [x for x in sh(["git", "ls-tree", "-r", "--name-only", ref]).splitlines() if x.endswith(".py")]
-    all_todo = []
-    hash_todo = []
-    ci_todo = []
-    for path in files:
-        try:
-            text = git_text(ref, path)
-        except Exception:
-            continue
-        for lineno, line in enumerate(text.splitlines(), 1):
-            rec = {"path": path, "line": lineno, "text": line.strip()}
-            if "TODO" in line:
-                all_todo.append(rec)
-            if re.search(r"#\s*TODO\b", line):
-                hash_todo.append(rec)
-            if "todo" in line.lower():
-                ci_todo.append(rec)
-    return {
-        "file_count": len(files),
-        "all_TODO_count": len(all_todo),
-        "hash_TODO_count": len(hash_todo),
-        "case_insensitive_count": len(ci_todo),
-        "all_TODO": all_todo,
-        "hash_TODO": hash_todo,
-        "case_insensitive_TODO": ci_todo,
-    }
+def scan(ref, path):
+    rows=[]
+    text=show(ref,path)
+    for n,line in enumerate(text.splitlines(),1):
+        if "TODO" in line:
+            rows.append({"line":n, "text":parse_todo_text(line), "raw":line.rstrip()})
+    return rows
 
-
-readme_path = Path(ROOT) / "README.md"
-readme = readme_path.read_text(encoding="utf-8")
-readme_lines = readme.splitlines()
+readme = show(DEV, "README.md")
+rlines = readme.splitlines()
 heading = "### 📝 Complete TODO List"
-heading_matches = [i + 1 for i, line in enumerate(readme_lines) if heading in line]
-heading_line = heading_matches[0] if heading_matches else None
-section_end = len(readme_lines) + 1
-if heading_line:
-    for j in range(heading_line, len(readme_lines)):
-        if j + 1 > heading_line and re.match(r"^#{1,3}\s+", readme_lines[j]):
-            section_end = j + 1
-            break
-section = "\n".join(readme_lines[(heading_line - 1 if heading_line else 0):(section_end - 1 if heading_line else 0)])
+h = next(i for i,l in enumerate(rlines) if l.strip()==heading)
+# find next markdown heading after h+1
+end = len(rlines)
+for j in range(h+1,len(rlines)):
+    if re.match(r"^#{1,6}\s+", rlines[j]):
+        end=j; break
+entry_re = re.compile(r"^- \[ \] \*\*(?P<path>.+?):(?P<line>\d+)\*\* - (?P<text>.*)$")
+entries=[]
+parse_errors=[]
+for i in range(h+1,end):
+    line=rlines[i]
+    if not line.strip():
+        continue
+    m=entry_re.match(line)
+    if m:
+        d=m.groupdict(); d["line"]=int(d["line"]); d["readme_line"]=i+1; d["raw"]=line
+        entries.append(d)
+    elif line.strip().startswith("-"):
+        parse_errors.append({"readme_line":i+1,"line":line})
 
-readme_entries = []
-for i, line in enumerate(readme_lines, 1):
-    if ".py:" in line and re.match(r"^\s*(?:[-*]|\d+\.)\s+", line):
-        readme_entries.append({"line": i, "text": line})
+base_changed_entries=[e for e in entries if e["path"] in CHANGED]
+base_other=[e for e in entries if e["path"] not in CHANGED]
+scans={}
+for path in CHANGED:
+    scans[path]={"base":scan(BASE,path), "dev":scan(DEV,path)}
 
-main_scan = scan(main_ref)
-dev_scan = scan(head)
-changed = sh(["git", "diff", "--name-status", f"{main_ref}...HEAD"])
-diff = sh([
-    "git", "diff", "--unified=100", f"{main_ref}...HEAD", "--",
-    "luffy/deepscaler/utils.py", "luffy/verl/verl/protocol.py"
-])
-paths = ["luffy/deepscaler/utils.py", "luffy/verl/verl/protocol.py"]
-file_data = {}
-for path in paths:
-    for label, ref in [("main", main_ref), ("dev", head)]:
-        try:
-            txt = git_text(ref, path)
-            file_data[f"{label}:{path}"] = base64.b64encode(txt.encode("utf-8")).decode("ascii")
-        except Exception as e:
-            file_data[f"{label}:{path}"] = "ERROR: " + repr(e)
+# Candidate regenerated entries for changed paths only.
+new_changed=[]
+for path in CHANGED:
+    for r in scans[path]["dev"]:
+        if r["text"]:
+            new_changed.append({"path":path,"line":r["line"],"text":r["text"]})
+candidate_entries = base_other + new_changed
+candidate_entries.sort(key=lambda e:(e["path"], e["line"]))
 
-summary = {
-    "run_id": os.environ.get("GITHUB_RUN_ID"),
-    "repository": os.environ.get("GITHUB_REPOSITORY"),
-    "head": head,
-    "main": main_sha,
-    "changed_name_status": changed,
-    "readme_lines": len(readme_lines),
-    "readme_bytes": len(readme.encode("utf-8")),
-    "heading_matches": heading_matches,
-    "section_end_line_exclusive": section_end,
-    "readme_entry_count": len(readme_entries),
-    "readme_first_entries": readme_entries[:15],
-    "readme_last_entries": readme_entries[-15:],
-    "main_scan_counts": {k: v for k, v in main_scan.items() if not isinstance(v, list)},
-    "dev_scan_counts": {k: v for k, v in dev_scan.items() if not isinstance(v, list)},
-    "main_files_with_TODO": sorted({r["path"] for r in main_scan["all_TODO"]}),
-    "dev_files_with_TODO": sorted({r["path"] for r in dev_scan["all_TODO"]}),
+def fmt(e):
+    return f"- [ ] **{e['path']}:{e['line']}** - {e['text']}"
+new_section_lines = [heading, ""] + [fmt(e) for e in candidate_entries]
+# Preserve one blank line before following heading, matching common layout.
+prefix = rlines[:h]
+suffix = rlines[end:]
+new_readme = "\n".join(prefix + new_section_lines + [""] + suffix)
+# Compare old section text to candidate.
+old_section = "\n".join(rlines[h:end]).strip("\n")
+new_section = "\n".join(new_section_lines)
+
+old_keys=[(e["path"],e["line"],e["text"]) for e in entries]
+new_keys=[(e["path"],e["line"],e["text"]) for e in candidate_entries]
+old_set=set(old_keys); new_set=set(new_keys)
+added=[x for x in new_keys if x not in old_set]
+removed=[x for x in old_keys if x not in new_set]
+
+# order validation
+order_bad=[]
+for a,b in zip(candidate_entries,candidate_entries[1:]):
+    if (a["path"],a["line"]) > (b["path"],b["line"]):
+        order_bad.append((a,b))
+
+diff = sh(["git","diff","--unified=30",f"{BASE}..{DEV}","--"]+CHANGED)
+
+report = {
+  "readme_context_before_heading": [{"n":i+1,"line":rlines[i]} for i in range(max(0,h-8),h+4)],
+  "readme_section_end_context": [{"n":i+1,"line":rlines[i]} for i in range(max(0,end-8),min(len(rlines),end+8))],
+  "heading_index_zero_based": h,
+  "section_end_index_zero_based_exclusive": end,
+  "old_entry_count": len(entries),
+  "parse_error_count": len(parse_errors),
+  "parse_errors": parse_errors[:20],
+  "base_changed_entry_count": len(base_changed_entries),
+  "base_changed_entries": [{k:e[k] for k in ("readme_line","path","line","text")} for e in base_changed_entries],
+  "base_code_scan": {p:scans[p]["base"] for p in CHANGED},
+  "dev_code_scan": {p:scans[p]["dev"] for p in CHANGED},
+  "candidate_changed_entries": new_changed,
+  "candidate_total_count": len(candidate_entries),
+  "added_vs_baseline": added,
+  "removed_vs_baseline": removed,
+  "order_bad_count": len(order_bad),
+  "order_bad": order_bad[:5],
+  "old_new_section_equal": old_section == new_section,
+  "readme_diff_stat": sh(["git","diff","--stat",f"{BASE}..{DEV}","--","README.md"], check=False),
+  "code_diff": diff,
+  "candidate_changed_readme_lines": [fmt(e) for e in candidate_entries if e["path"] in CHANGED],
+  "neighbors": [],
 }
+# neighbors around changed path positions
+for p in CHANGED:
+    idx=next((i for i,e in enumerate(candidate_entries) if e["path"]==p), None)
+    if idx is not None:
+        report["neighbors"].append({"path":p, "start_index":idx, "lines":[fmt(e) for e in candidate_entries[max(0,idx-3):idx+len([x for x in candidate_entries if x['path']==p])+3]]})
 
-parts = [
-    ("SUMMARY_JSON", json.dumps(summary, ensure_ascii=False, indent=2)),
-    ("README_BASE64", base64.b64encode(readme.encode("utf-8")).decode("ascii")),
-    ("README_SECTION", section),
-    ("MAIN_TODOS_JSON", json.dumps(main_scan, ensure_ascii=False, indent=2)),
-    ("DEV_TODOS_JSON", json.dumps(dev_scan, ensure_ascii=False, indent=2)),
-]
-for key, value in file_data.items():
-    parts.append((f"FILE_BASE64 {key}", value))
-parts.append(("DIFF_MAIN_TO_DEV", diff))
-report = "\n\n".join(f"===== {name} =====\n{content}" for name, content in parts)
-Path(ROOT, "todo_inspect_report.txt").write_text(report, encoding="utf-8")
-print(report[:30000])
-print("\nREPORT_CHARS", len(report))
+text=json.dumps(report,ensure_ascii=False,indent=2)
+Path(ROOT,"todo_plan_report.json").write_text(text,encoding="utf-8")
+print(text[:50000])
+print("REPORT_CHARS",len(text))
 
-token = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN")
-repo = os.environ.get("GITHUB_REPOSITORY")
-if not token or not repo:
-    print("No token/repo environment; skipping issue creation")
-    raise SystemExit(0)
-
-
-def api(path, payload=None):
-    data = None if payload is None else json.dumps(payload).encode("utf-8")
-    req = urllib.request.Request(
-        f"https://api.github.com/repos/{repo}/{path}",
-        data=data,
-        method="POST" if payload is not None else "GET",
-        headers={
-            "Authorization": f"Bearer {token}",
-            "Accept": "application/vnd.github+json",
-            "Content-Type": "application/json",
-            "X-GitHub-Api-Version": "2022-11-28",
-        },
-    )
-    with urllib.request.urlopen(req) as resp:
-        return json.loads(resp.read().decode("utf-8"))
-
-
-try:
-    title = f"TODO inspection data run {os.environ.get('GITHUB_RUN_ID')}"
-    issue = api("issues", {"title": title, "body": "Automated temporary inspection report. Safe to close."})
-    number = issue["number"]
-    print("CREATED_ISSUE", number, issue.get("html_url"))
-    chunk_size = 45000
-    chunks = [report[i:i + chunk_size] for i in range(0, len(report), chunk_size)]
-    for idx, chunk in enumerate(chunks, 1):
-        body = f"### Report chunk {idx}/{len(chunks)}\n\n```text\n{chunk}\n```"
-        api(f"issues/{number}/comments", {"body": body})
-    print("ISSUE_NUMBER", number, "CHUNKS", len(chunks))
-except Exception as e:
-    print("ISSUE_CREATION_FAILED", repr(e))
-    raise
+token=os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN")
+repo=os.environ.get("GITHUB_REPOSITORY")
+if token and repo:
+    def api(path,payload=None):
+        data=None if payload is None else json.dumps(payload).encode()
+        req=urllib.request.Request(f"https://api.github.com/repos/{repo}/{path}",data=data,method="POST" if payload is not None else "GET",headers={"Authorization":f"Bearer {token}","Accept":"application/vnd.github+json","Content-Type":"application/json"})
+        with urllib.request.urlopen(req) as r: return json.loads(r.read().decode())
+    issue=api("issues",{"title":f"TODO plan data run {os.environ.get('GITHUB_RUN_ID')}","body":"Automated temporary plan report."})
+    body=f"### Plan report\n\n```json\n{text[:55000]}\n```"
+    api(f"issues/{issue['number']}/comments",{"body":body})
+    print("ISSUE",issue["number"])
